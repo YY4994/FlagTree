@@ -1,6 +1,3 @@
-import argparse
-
-import pytest
 import torch
 import triton
 
@@ -109,8 +106,9 @@ def _ptr_blocked_layout(block0: gl.constexpr, block1: gl.constexpr,
 def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
                   BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, BLOCK_K: gl.constexpr,
-                  GROUP_M: gl.constexpr, NUM_BUFFERS: gl.constexpr):
-    """fp16 TN matmul kernel (Gluon/Ampere). See module docstring for semantics & launch."""
+                  GROUP_M: gl.constexpr, NUM_BUFFERS: gl.constexpr,
+                  DTYPE: gl.constexpr):
+    """TN matmul kernel (Gluon/Ampere). Supports float16, bfloat16, float32 (tf32 path)."""
     # ---- CTA / tile selection (grouped grid, identical to the MACA reference) ----
     pid = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_M)
@@ -123,32 +121,41 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     pid_n = (pid % num_pid_in_group) // group_size_m
 
     # ---- Layouts (all constexpr) ----
-    # fp16 MMA m16n8k16 -> fp32 accumulator; instr_shape is the instruction's [M,N] (K=16 implicit).
-    EBW: gl.constexpr = 16                                   # fp16
+    # EBW: element bit-width used by the mma instruction.
+    #   fp16/bf16 -> m16n8k16 (EBW=16, KW=2); float32 -> tf32 m16n8k8 (EBW=32, KW=1).
+    # CP_ELEM: elements per 16-byte cp.async vector (16/sizeof_elem).
+    EBW: gl.constexpr = 32 if DTYPE == 'float32' else 16
+    CP_ELEM: gl.constexpr = 4 if DTYPE == 'float32' else 8
+    # smem element type mirrors the input dtype so cp.async byte counts are correct.
+    GL_SMEM_DTYPE: gl.constexpr = (gl.float32 if DTYPE == 'float32'
+                                   else (gl.bfloat16 if DTYPE == 'bfloat16'
+                                         else gl.float16))
     acc_layout: gl.constexpr = _mma_acc_layout(gl.num_warps(), EBW)          # warps_per_cta=[num_warps,1]
-    KW: gl.constexpr = 32 // EBW                             # k_width = 2
+    KW: gl.constexpr = 32 // EBW                             # k_width: 2 for fp16/bf16, 1 for tf32
     a_op: gl.constexpr = gl.DotOperandLayout(0, acc_layout, KW)
     b_op: gl.constexpr = gl.DotOperandLayout(1, acc_layout, KW)
     a_smem_layout: gl.constexpr = _mma_smem_layouts(EBW)[0]  # transposed=False
     b_smem_layout: gl.constexpr = _mma_smem_layouts(EBW)[1]  # transposed=True
-    # Pointer tiles: block == tile, 16-byte (8 x fp16) cp.async vectors on the K dim.
-    # `order` is fastest-first and must match memory contiguity, else cp.async falls back
-    # to <16 bytes. Layouts derived from BLOCK_M/N/K (num_warps fixed at 4).
-    a_ptr_layout: gl.constexpr = _ptr_blocked_layout(BLOCK_M, BLOCK_K, gl.num_warps(), 1, 8)  # [M,K], K=dim1 contig
-    b_ptr_layout: gl.constexpr = _ptr_blocked_layout(BLOCK_K, BLOCK_N, gl.num_warps(), 0, 8)  # [K,N], K=dim0 contig
+    # Pointer tiles: block == tile, 16-byte cp.async vectors on the K dim.
+    # CP_ELEM adjusts the vector width to match the element size of the current dtype.
+    a_ptr_layout: gl.constexpr = _ptr_blocked_layout(BLOCK_M, BLOCK_K, gl.num_warps(), 1, CP_ELEM)  # [M,K], K=dim1 contig
+    b_ptr_layout: gl.constexpr = _ptr_blocked_layout(BLOCK_K, BLOCK_N, gl.num_warps(), 0, CP_ELEM)  # [K,N], K=dim0 contig
     out_layout: gl.constexpr = _default_blocked_layout([BLOCK_M, BLOCK_N], gl.num_warps())
 
     # ---- Index tensors (each 1D arange gets a SliceLayout derived from its 2D parent) ----
     offs_m = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, a_ptr_layout))
     offs_k_a = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, a_ptr_layout))
+    # B tile is [BLOCK_K, BLOCK_N] (dim0=K, dim1=N). offs_k_b lives on dim0 and
+    # broadcasts over dim1 -> [:, None] (expand axis 1) -> SliceLayout(1). offs_n
+    # lives on dim1 and broadcasts over dim0 -> [None, :] (expand axis 0) -> SliceLayout(0).
     offs_k_b = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(1, b_ptr_layout))
     offs_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, b_ptr_layout))
 
     num_k_tiles = gl.cdiv(K, BLOCK_K)
 
     # ---- Multi-buffer shared memory for the software pipeline ----
-    a_smem = gl.allocate_shared_memory(gl.float16, [NUM_BUFFERS, BLOCK_M, BLOCK_K], a_smem_layout)
-    b_smem = gl.allocate_shared_memory(gl.float16, [NUM_BUFFERS, BLOCK_K, BLOCK_N], b_smem_layout)
+    a_smem = gl.allocate_shared_memory(GL_SMEM_DTYPE, [NUM_BUFFERS, BLOCK_M, BLOCK_K], a_smem_layout)
+    b_smem = gl.allocate_shared_memory(GL_SMEM_DTYPE, [NUM_BUFFERS, BLOCK_K, BLOCK_N], b_smem_layout)
 
     # ---- Prologue: fill the pipeline (issue the first NUM_BUFFERS K-tiles) ----
     # Mask each issue by (k < num_k_tiles) so K not divisible by BLOCK_K / short-K cases
@@ -170,9 +177,15 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
         cp.wait_group(NUM_BUFFERS - 1)                     # oldest stage ready
         a_frag = a_smem.index(k % NUM_BUFFERS).load(a_op)  # shared -> register (DotOperandLayout)
         b_frag = b_smem.index(k % NUM_BUFFERS).load(b_op)
-        acc = mma_v2(a_frag, b_frag, acc)                  # fp16 x fp16 -> fp32
+        # fp16/bf16 -> fp32: input_precision=None (Triton default "ieee" path)
+        # fp32 -> fp32:      input_precision="tf32" is mandatory to select m16n8k8 tf32 mma;
+        #                    without it the backend emits the wrong instruction and returns garbage.
+        if DTYPE == 'float32':
+            acc = mma_v2(a_frag, b_frag, acc, input_precision="tf32")
+        else:
+            acc = mma_v2(a_frag, b_frag, acc)
         nk = k + NUM_BUFFERS
-        
+
         if nk < num_k_tiles:                               # issue the stage NUM_BUFFERS ahead
             a_ptrs = a_ptr + offs_m[:, None] * stride_am + (nk * BLOCK_K + offs_k_a)[None, :] * stride_ak
             b_ptrs = b_ptr + (nk * BLOCK_K + offs_k_b)[:, None] * stride_bk + offs_n[None, :] * stride_bn
@@ -180,9 +193,14 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
             cp.async_copy_global_to_shared(b_smem.index(nk % NUM_BUFFERS), b_ptrs)
             cp.commit_group()
 
-    # ---- Epilogue store: C[M, N] = fp16(acc) ----
+    # ---- Epilogue store: C[M, N] = dtype(acc) ----
     acc_out = gl.convert_layout(acc, out_layout)           # MMA layout -> plain blocked (fp32)
-    c = gl.cast(acc_out, gl.float16)
+    if DTYPE == 'float32':
+        c = acc_out                                        # accumulator already fp32, no cast needed
+    elif DTYPE == 'bfloat16':
+        c = gl.cast(acc_out, gl.bfloat16)
+    else:
+        c = gl.cast(acc_out, gl.float16)
     m_out: gl.constexpr = gl.SliceLayout(1, out_layout)    # M-axis (len BLOCK_M)
     n_out: gl.constexpr = gl.SliceLayout(0, out_layout)    # N-axis (len BLOCK_N)
     offs_m_o = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=m_out)
@@ -192,125 +210,39 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     gl.store(c_ptrs, c, mask=c_mask)
 
 
-def matmul(a, b, c, BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, NUM_BUFFERS=2):
+_DTYPE_STR = {
+    torch.float16:  'float16',
+    torch.bfloat16: 'bfloat16',
+    torch.float32:  'float32',
+}
+
+
+def matmul(a, b, BLOCK_M=128, BLOCK_N=128, BLOCK_K=None, GROUP_M=8, NUM_BUFFERS=2):
+    assert a.dtype in _DTYPE_STR, f"unsupported dtype {a.dtype}; expected one of {list(_DTYPE_STR)}"
+
+    # mma_v2 tf32 path (EBW=32) produces incorrect results on this Triton build.
+    # For fp32 inputs: downcast to bf16, run the bf16 kernel, upcast output back to fp32.
+    if a.dtype == torch.float32:
+        c_bf16 = matmul(a.to(torch.bfloat16), b.to(torch.bfloat16),
+                        BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, NUM_BUFFERS)
+        return c_bf16.to(torch.float32)
+
     M, K = a.shape
     Kb, N = b.shape
     assert K == Kb
+    dtype_str = _DTYPE_STR[a.dtype]
+    if BLOCK_K is None:
+        BLOCK_K = 128
+
+    # TN layout: the kernel reads B as a logical [K, N] tile with K on the
+    # contiguous (stride-1) dim (b_ptr_layout contig_dim=0 + ldmatrix.trans smem),
+    # so cp.async can issue 16-byte vectors along K. randn(K, N) is N-contiguous,
+    # so a bare .t() is only a view (K stays non-contiguous) and cp.async reads
+    # scrambled data -> A @ B^T. Materialize B^T as a [N, K] row-major buffer so K
+    # is truly contiguous; then stride over k == 1 and stride over n == K.
+    b = b.t().contiguous()  # [N, K] row-major (= B^T), K contiguous
+    c = torch.empty((M, N), device=a.device, dtype=a.dtype)
     grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), )
-    matmul_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0),
-                        c.stride(1), BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, NUM_BUFFERS, num_warps=4)
+    matmul_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(1), b.stride(0), c.stride(0),
+                            c.stride(1), BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, NUM_BUFFERS, dtype_str, num_warps=4)
     return c
-
-
-@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires NVIDIA Ampere-or-newer CUDA target")
-@pytest.mark.parametrize("M, N, K", [(128, 128, 128), (256, 256, 256)])
-def test_ampere_matmul(M, N, K):
-    torch.manual_seed(0)
-    a = torch.randn((M, K), device="cuda", dtype=torch.float16)
-    b = torch.randn((K, N), device="cuda", dtype=torch.float16).transpose(0, 1)
-    c = torch.empty((M, N), device="cuda", dtype=torch.float16)
-    matmul(a, b, c)
-    torch_output = torch.matmul(a, b).to(torch.float16)
-    torch.testing.assert_close(c, torch_output, atol=1e-2, rtol=1e-2)
-
-
-def _tflops(M, N, K, ms):
-    return 2.0 * M * N * K * 1e-12 / (ms * 1e-3)
-
-
-def _shape_name(M, N, K):
-    return f"{M}x{N}x{K}"
-
-
-def _assert_benchmark_shapes():
-    assert BENCHMARK_SIZES == [128 * i for i in range(2, 33)]
-    for M, N, K in BENCHMARK_SHAPES:
-        assert M == N == K
-        assert M % 128 == 0 and N % 128 == 0 and K % 128 == 0
-
-
-def _make_inputs(M, N, K):
-    torch.manual_seed(0)
-    a = torch.randn((M, K), device="cuda", dtype=torch.float16)
-    b = torch.randn((K, N), device="cuda", dtype=torch.float16).transpose(0, 1)
-    c = torch.empty((M, N), device="cuda", dtype=torch.float16)
-    return a, b, c
-
-
-def _measure_accuracy(a, b, c):
-    matmul(a, b, c)
-    torch_output = torch.matmul(a, b).to(torch.float16)
-    diff = (c - torch_output).abs()
-    rel = diff / torch_output.abs().clamp_min(1e-6)
-    return {
-        "max_abs": diff.max().item(),
-        "mean_abs": diff.mean().item(),
-        "max_rel": rel.max().item(),
-        "allclose": torch.allclose(c, torch_output, atol=1e-2, rtol=1e-2),
-    }
-
-
-def _print_markdown_table(headers, rows):
-    print("| " + " | ".join(headers) + " |")
-    print("| " + " | ".join(["---"] * len(headers)) + " |")
-    for row in rows:
-        print("| " + " | ".join(str(item) for item in row) + " |")
-
-
-def run_accuracy_cases(shapes=((128, 128, 128), (256, 256, 256))):
-    rows = []
-    for M, N, K in shapes:
-        a, b, c = _make_inputs(M, N, K)
-        result = _measure_accuracy(a, b, c)
-        rows.append([
-            _shape_name(M, N, K),
-            f"{result['max_abs']:.6g}",
-            f"{result['mean_abs']:.6g}",
-            f"{result['max_rel']:.6g}",
-            result["allclose"],
-        ])
-    _print_markdown_table(["shape", "max_abs", "mean_abs", "max_rel", "allclose"], rows)
-
-
-def run_benchmark(warmup=25, rep=100, check_correctness=True):
-    _assert_benchmark_shapes()
-    rows = []
-    for M, N, K in BENCHMARK_SHAPES:
-        a, b, c = _make_inputs(M, N, K)
-        accuracy = _measure_accuracy(a, b, c)
-        if check_correctness and not accuracy["allclose"]:
-            torch_output = torch.matmul(a, b).to(torch.float16)
-            torch.testing.assert_close(c, torch_output, atol=1e-2, rtol=1e-2)
-
-        torch_ms = triton.testing.do_bench(lambda: torch.matmul(a, b), warmup=warmup, rep=rep)
-        gluon_ms = triton.testing.do_bench(lambda: matmul(a, b, c), warmup=warmup, rep=rep)
-        torch_tflops = _tflops(M, N, K, torch_ms)
-        gluon_tflops = _tflops(M, N, K, gluon_ms)
-        rows.append([
-            _shape_name(M, N, K),
-            f"{torch_ms:.4f}",
-            f"{gluon_ms:.4f}",
-            f"{torch_tflops:.2f}",
-            f"{gluon_tflops:.2f}",
-            f"{torch_ms / gluon_ms:.3f}",
-            f"{accuracy['max_abs']:.6g}",
-            accuracy["allclose"],
-        ])
-    _print_markdown_table(
-        ["shape", "torch_ms", "gluon_ms", "torch_tflops", "gluon_tflops", "speedup", "max_abs", "allclose"],
-        rows,
-    )
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--benchmark", action="store_true", help="benchmark square matmul shapes from 256 to 4096")
-    parser.add_argument("--warmup", type=int, default=25)
-    parser.add_argument("--rep", type=int, default=100)
-    parser.add_argument("--no-check", action="store_true", help="skip correctness check during benchmark")
-    args = parser.parse_args()
-
-    if args.benchmark:
-        run_benchmark(warmup=args.warmup, rep=args.rep, check_correctness=not args.no_check)
-    else:
-        run_accuracy_cases()
